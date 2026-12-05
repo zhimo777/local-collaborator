@@ -1,0 +1,48 @@
+{
+  "name": "local-collaborator",
+  "version": "1.0.16",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "协作者",
+      "en": "Collaborator"
+    },
+    "icon": "team",
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "open-board",
+          "label": "协作者",
+          "icon": "team"
+        }
+      ],
+      "panels": [
+        {
+          "id": "board",
+          "title": {
+            "zh": "任务步骤",
+            "en": "Task steps"
+          },
+          "icon": "todo",
+          "presentation": "sheet",
+          "placement": [
+            "session.tab",
+            "chat.panel",
+            "features"
+          ]
+        }
+      ]
+    }
+  }
+}

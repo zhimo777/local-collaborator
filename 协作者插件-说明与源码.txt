@@ -1,0 +1,795 @@
+协作者（local-collaborator）· 插件说明与完整源码
+================================================================
+这份 TXT 是给另一个 AI 做「设计评审 / 优化讨论」用的：前面是设计说明、机制与已知问题，
+后面附完整源码（package.json / manifest.yaml / cordis.patch.yml / lib/busy.js / lib/index.js），
+以及配套的协作技能 SKILL.md。
+请只评价这份材料里的实现本身；代码就是当前手机主机上实际运行的那份（2026-11-28 快照）。
+
+2026-11-29 v1.0.1 变更（附录源码是改动前快照，以 lib/ 下实际代码为准）：
+- 等授权类调用（schedule_create / schedule_edit / plugin_manager / handoff）也冻结计时；
+  结果里写明 authorization_required、被中止、超时或取消的调用，会回溯扣掉那段时间。
+- 标题里已经写明时长的步骤，后缀只放实测时间，不再重复写同一份「预计」。
+
+2026-11-29 v1.0.2 变更：
+- 每步时间后缀统一成一种格式：`〔已用 12s / 预计 30s〕`，待办卡片和任务面板用同一套。
+  未开始写「已用 0s」，没有预估写「预计 —」，超时在末尾加「·超」。
+- 模型写在标题里的时长（如「等待60s」「查资料（约3m）」）会从标题挪到后缀的「预计」里，
+  同一个数不会出现两次。
+
+2026-12-05 v1.0.13 变更：
+- 解释风格从「全局一份」改成「按对话各自一份」：面板里切换只影响当前对话，
+  其它对话保持自己的风格；没设过的对话回落到全局默认（默认＝标准，不注入快照）。
+- 状态文件升级为 `{ v: 2, style: 默认, sessions: { 会话 id: 风格 } }`，旧格式仍可读，
+  最多保留最近 200 个会话的风格。
+
+2026-12-05 v1.0.14 变更（按评审清单只做值得做的那几条）：
+- 状态文件改成原子写入：先写同目录临时文件再 rename，崩在写一半也不会留下半截 JSON；
+  读到坏 JSON 会先改名成 `.corrupt-<时间戳>` 留证，再当空处理，不静默覆盖现场。
+- 事件空窗超过 10 分钟（引擎休眠 / 被挂起）不再算成干活：空窗之前那段封存在最后一个事件时刻，
+  面板提示「疑似挂起」。
+- 面板进度改为按「预计时长」加权（不再按步数），「剩余」扣掉进行中那步已用的时间。
+- 评审建议加「已扣除等待 X」，试了一下又撤掉：用户不需要知道自己回应等待了多久，
+  而「已用不涨」步骤里已经显示为「已暂停」，多一行只会让人以为在统计等待时长。
+- 被挤出的会话会连同「疑似挂起」标记一起清理，Map 不随会话数无限增长。
+- 修一个口子：在没有会话上下文的面板里（如「全部功能」入口）点风格，原先会把空 id 当成
+  「改全局默认」，一次误触就把所有新对话的默认改掉了。现在直接提示「请在对话里打开面板再切换」。
+- 没做：拆文件、行为评测（评审里列了，但收益低于改动风险）。
+
+2026-12-05 v1.0.15 变更：
+- 面板里切完风格的那句提示不再一闪而过：之前提示写在一次 emit 里，2 秒后的面板刷新就把它冲掉了；
+  现在按会话存着，下次切换才覆盖。
+- 三份状态文件合并成一份 `collaborator-state.json`（`v: 3`）：待办缓存 / 每步计时 / 解释风格
+  一次原子写全部落盘，不会再出现「计时写成功、待办没写成功」的半截状态。
+  首次启动自动从旧三份文件迁移，旧文件保留不删（想回退还能用）。
+- 事件重放已核实：恢复会话时历史事件是 seed 直接进日志、不经过 `commit`，也就是不会重新派发给
+  插件（源码注释原话：Seed events never publish on `session/event`）。所以插件不需要防重放逻辑。
+
+一句话：这是一个 dsh-go 手机 App 的本地小插件，只做一件事——把待办步骤的
+「已用时间 / 预计时间」写回 todo 标题，让 App 的任务浮窗能显示每步进度与耗时。
+它不参与安全判定、不注册系统提示词以外的状态、不做授权，纯代码 0 token。
+
+阅读顺序建议：一 → 二 → 三 → 四（机制）→ 五（token 账）→ 六（已知问题）→ 七（想请教的问题）→ 附录源码。
+
+一、为什么是这个形态（背景取舍）
+------------------------------
+这个插件是一个更大的「Agent 协作方案」的一部分。此前有一版很重的「顾问模式 6.0」插件
+（约 2900 行：五决策安全策略、命令解析、操作级授权、工具能力登记、内容指纹、任务状态机、面板），
+实测问题很多：未登记工具的授权是死路、白名单漏判（awk/apt-get/docker 被判只读）、
+询问/拦截可见性不可靠、提示词与状态注入成本高等。最终决定做减法：
+
+- 提问：不再自研协议与卡片渲染，直接用宿主内置工具 `ask_user_question`（问题/背景/推荐/选项/自由输入都由 App 原生渲染）。
+- 规则：哪些时候该问、什么时候不该问，写在 `agent-collaboration` 技能里，按需加载，不常驻烧 token。
+- 安全：不设代码硬闸（本机宿主没有权限系统，审批对沙箱升级是自动放行的，硬拦只能靠插件自己写；
+  这条路已被 B 路线主动放弃，删除/发布/付款等不可逆操作只靠规则与宿主）。
+- 只留代码：待办投影这件事必须由代码做（模型写回会浪费 token 且不稳定），所以做成这个插件。
+
+二、运行环境与安装
+------------------
+- 环境：手机 App 内的 DSH 引擎（Cordis 4.1.0 / @deepseek-ai/dsh 0.2.2-rc.1 / Node 24.x），单用户、本地。
+- 目录：`$DSH_HOME/dsh-go/plugins/local-collaborator/`（DSH_HOME 默认 ~/.dsh），
+  通过 `dsh plugin --profile web add <目录>` 登记进 profile；App「设置 › 插件 › 已安装」可看到
+  「协作者」，右侧开关启用/停用（停用即卸载插件，投影与一句协作提示一起消失）。
+- 插件同时以 Cordis hook 形式加载（package.json 有 `dsh.bundle.patch`），
+  所以它既能用 dshGo 面板，也能订阅 systemPrompt / session 事件。
+- 修改 `lib/` 代码后需要重启引擎才生效；改 manifest/清单 App 会自动重读。
+
+三、文件与职责
+--------------
+| 文件 | 职责 |
+|---|---|
+| package.json | 插件清单：name、dsh.bundle.patch、dshGo 标题/图标/面板贡献 |
+| manifest.yaml | dsh-go 元信息（名称、类型、版本、描述） |
+| cordis.patch.yml | 加载入口（insert id/name） |
+| lib/busy.js | 忙时时钟：只累计「回合开始 → 回合结束」以及工具执行期间，等待用户时冻结 |
+| lib/index.js | 全部逻辑：会话事件监听、todo 写回、预估锁定、卡片式的步骤面板 |
+
+四、关键机制
+------------
+4.1 投影待办（核心）
+- 为什么需要：App 的任务浮窗只认 `todo_write` 这一份清单，且每回合开始会被清空。
+- 做法：监听 `session/event` 的 `todo/write`，缓存最近一份未完成清单（落盘到
+  `$DSH_HOME/dsh-go/state/todo-projection.json`，重启后可恢复，最多 50 个会话）；
+  在 todo 变化后 250ms 防抖写回一次，把「已用/预计」补进每个待办标题；
+  回合开始/结束时各补写一次，保证浮窗不消失、停手时秒数冻结在准确位置。
+- 标题格式：`等第 1 段闹钟（30s）（已12s/预计30s）`；插件自己加的后缀会被递归剥离，
+  避免格式变化后旧后缀叠加成乱码。
+
+4.2 忙时时钟（只算真正干活的时间）
+- 信号：`turn/start` → 开始计时；`turn/end` → 暂停。
+- 关键补丁（最近修复）：询问框/宿主审批出现在回合内时，回合没结束，旧实现会把「等你回答」
+  的时间也算进去。现在监听 `tool/call`（`ask_user_question`）→ 立刻冻结并写回一次，
+  `tool/result` → 恢复；`approval/asked` / `approval/decided` 同样冻结/恢复。
+- 已实测：询问卡弹出时「已用」停在约 12 秒不再涨；回答后继续走。
+- 单回合最多累计 6 小时（防御漏事件）；等待用户、空闲都不计入。
+
+4.3 一次性预估 + 区间
+- 模型在开工写待办时，一次性给每步估时长写进标题，如 `查资料（约3m）`、`写稿（约4–6m）`、
+  `等待到点（60s）`；之后只更新状态，不再重估。
+- 插件在步骤第一次出现时锁定预估（标题里的明确时长/区间优先，否则用历史平均）；
+  区间取中点用于「总预计/剩余」求和，显示时保留区间（`预计4m–6m`）。
+- 超预估 20% 时在标题后缀标 `·超`。
+- 面板顶部显示：进行中/待开始步数、总预计、剩余预计；每 5 秒刷新一次（仅面板开着且 Agent 在干活时）。
+
+4.4 面板
+- 贡献一个「任务步骤」面板（session.tab / chat.panel / features 三个位置），
+  显示进度条、每步状态与「已用/预计」、以及提示文字。
+- 面板数据每 5 秒重算一次，纯 UI，不经过模型。
+
+4.5 提示词
+- 插件只注册一条**常量**系统提示段（约 110 字）：
+  「多步任务开工时先建 todo_write 清单，并给每步估一个时长写进标题（如「查资料（约3m）」
+  「写稿（约4–6m）」「等待到点（60s）」）；之后只更新状态、不再改预估；
+  要用户拍板时用 ask_user_question，不要把问题埋进正文。」
+- 不注册 systemPrompt.context、不放时间/状态类动态字段，所以不会触发「整份提示词重复追加」。
+
+五、token 与资源账（实测）
+--------------------------
+- 常驻 token：那条常量提示约 110 字（≈75 token/轮）；技能目录一行；无其它。
+- 询问卡：只在真正调用 ask_user_question 时产生（问题+选项，通常几百 token）。
+- 投影写回：`todo/write` 会话事件，**不进模型提示词，0 token**。
+- 历史对照：旧的 5.x 把「已用忙时」放进 system prompt section，实测 234/235 步整份追加、
+  单份约 10.7k 字符、全会话 251 万字符（≈167 万 token）；本插件没有这个结构。
+- 资源开销：等待步骤进行中时，5 秒写回一次 todo 事件（写会话日志、刷 UI，不花 token）；
+  实测等待期间约 0.11 条/秒。如果在意日志体积，可下调刷新频率。
+
+六、已实测 / 待确认
+--------------------
+已实测：
+- 插件登记与开关：profile 依赖 `local-collaborator@link:…`，App 插件页可启用/停用；
+- 投影写回：会话日志里 todo 标题带「（已 …/预计 …）」，共 57 条 todo/write 中 16 条带后缀；
+- 忙时冻结：询问卡等待期间秒数停住（用户现场确认「停住了」）；
+- 提示词不重复：本会话 153 步只有 7 次 system message 追加，且都在装卸/改版/重启时。
+- 预估锁定与区间：代码已通过 dsh-go 自带检查器（面板中英文、三个位置都能画）。
+
+待确认 / 未验证：
+- 停用插件后，已写回的标题后缀会保留在最后一次写回里（App 任务浮窗可能仍显示旧耗时）；
+- 多个会话并行时，面板/计时是否互不干扰（当前按 sessionId 隔离，未做多会话实测）；
+- 插件重载后，正在计时的步骤从本回合重新计时（设计如此，但会丢失重载前的准确起点）；
+- 极长的等待（>6 小时）会被单回合上限截断。
+
+七、已知问题与可优化点（欢迎批判）
+----------------------------------
+1) 预估依赖模型在标题里写时长：模型不写就没有准确预估，会退回历史平均；模型写错会一直错到任务结束。
+   要不要改成「模型只给轻/中/重，代码换算区间」？
+2) 每 5 秒写回一次 todo 事件：不花 token，但会写日志、刷 UI；是否改成 10 秒或只在状态变化时写？
+3) 区间只取中点做总预计：对偏斜区间（如 1–10 分钟）会失真；是否应该显示「最晚完成时间」或取上限做风险提示？
+4) 忙时时钟只在「回合 + 工具执行」期间走：模型思考时间算在回合内（正确），
+   但「用户发消息 → 模型开始」之间的排队时间是否该算？目前算（属于回合内）。
+5) 后缀递归剥离依赖正则：如果用户/模型在标题里本来就用「（…）」写备注，可能被误剥。
+6) 状态只存在内存 + 50 会话缓存：引擎重启后正在进行的步骤会重新计时；是否需要把开始时刻也落盘？
+7) 面板 5 秒轮询：面板关掉后不再刷；但面板开着、Agent 空闲时会每 5 秒重算一次（无副作用，纯 CPU）。
+8) 与技能的分工：插件注入的那句提示与 agent-collaboration 技能有重叠（都教何时建清单），
+   是否应该把提示全部挪进技能、插件只做投影（更省 token，但可靠性下降）？
+9) 无安全硬拦（B 路线主动放弃）：删除/发布/付款只靠规则与宿主审批；如果以后要加回，
+   建议只做「不可逆操作清单」的极薄闸，而不是回到 6.0 的全量策略。
+
+八、想请教外部 AI 的问题
+------------------------
+1) 「开工一次性预估、执行中不重估」和「每步动态校准」哪个更好？前者稳定、后者准但会跳；
+   有没有第三种方案（例如只在偏差超阈值时提示，不改数字）？
+2) 模型预估应该给单点、区间，还是轻/中/重？对普通用户，区间怎么写才不像承诺、又能帮上忙？
+3) 忙时时钟的边界：除了「等用户回答/等审批」，还有哪些等待应该排除（网络重试、工具卡住、限流）？
+   怎么在不接模型的前提下识别？
+4) 投影写回的频率与方式：写 todo 标题（当前做法）vs 面板只读预算 vs 回合脚注，哪种对用户最不打扰？
+5) 插件与技能的分工：提示词放插件常驻（可靠但费 token）还是放技能按需（省但可能不触发）？
+   有没有折中（例如只在多步任务的第一轮注入一次）？
+6) 如果只能改三处，先改哪三处（按收益排序）？
+7) 有没有更成熟的参考做法（任务队列 UI、IDE 构建时长、CI 预估、Agent 产品的步骤条）可以借鉴？
+
+附：完整源码
+
+{
+  "name": "local-collaborator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": { "zh": "协作者", "en": "Collaborator" },
+    "icon": "team",
+    "contributes": {
+      "panels": [
+        {
+          "id": "board",
+          "title": { "zh": "任务步骤", "en": "Task steps" },
+          "icon": "todo",
+          "placement": ["session.tab", "chat.panel", "features"]
+        }
+      ]
+    }
+  }
+}
+
+===== manifest.yaml =====
+
+name: local-collaborator
+type: hook
+version: 1.0.0
+description: 协作者：投影待办（把每步已用/预计写回 todo 标题，供 App 任务浮窗显示）+ 一句协作提示。
+
+===== cordis.patch.yml =====
+
+# id: any unique id; name: must equal "name" in package.json.
+- insert:
+    - id: local-collaborator
+      name: local-collaborator
+
+===== lib/busy.js =====
+
+// lib/busy.js —— 忙时时钟
+// 只累计 Agent 真正在干活的时段（回合开始 → 回合结束），等待用户 / 空闲的时间不算。
+// 「已用时间」= 步骤开始以来，与这些工作时段的实际重叠时长，所以空闲时它会停住不动。
+
+// 单个回合最多算 6 小时：万一漏掉了回合结束事件，也不会把后面整段空闲都算进去。
+const MAX_SPAN_MS = 6 * 60 * 60 * 1000
+const MAX_SPANS = 500
+
+function overlap(fromA, toA, fromB, toB) {
+  const from = Math.max(fromA, fromB)
+  const to = Math.min(toA, toB)
+  return to > from ? to - from : 0
+}
+
+export class BusyClock {
+  constructor() {
+    this.open = null // 正在工作的时段起点；null 表示空闲
+    this.spans = [] // 已经结束的工作时段
+  }
+
+  // 回合开始：时钟开始走。重复调用不重置起点。
+  markBusy(at) {
+    if (this.open === null) this.open = at
+  }
+
+  // 回合结束 / 等待用户：暂停，把这一段封存起来。
+  markIdle(at) {
+    if (this.open === null) return
+    const from = this.open
+    this.open = null
+    const to = Math.min(at, from + MAX_SPAN_MS)
+    if (to > from) {
+      this.spans.push({ from, to })
+      if (this.spans.length > MAX_SPANS) this.spans.splice(0, this.spans.length - MAX_SPANS)
+    }
+  }
+
+  isBusy() {
+    return this.open !== null
+  }
+
+  // [from, to] 这段时间里真正工作了多少毫秒；to 省略 = 到现在。
+  elapsed(from, to = Date.now()) {
+    if (!Number.isFinite(from)) return 0
+    const end = Math.max(from, to)
+    let total = 0
+    for (const span of this.spans) total += overlap(span.from, span.to, from, end)
+    if (this.open !== null) total += overlap(this.open, Math.min(end, this.open + MAX_SPAN_MS), from, end)
+    return total
+  }
+}
+
+===== lib/index.js =====
+
+// lib/index.js —— 协作者（投影待办）：把每步的已用/预计写回 todo 标题，供 App 任务浮窗显示。
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { homedir } from 'node:os'
+import { BusyClock } from './busy.js'
+
+// DSH 的 todos 投影在每个回合开始时清空（turn/start → null），所以任务条会随新回合消失。
+// 这里把上一份未完成的待办缓存下来（也会落盘，重启后还在），新回合开始时补写回去。
+const STATE_FILE = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'dsh-go', 'state', 'todo-projection.json')
+
+// 这些工具一调用就进入「等用户」，Agent 没在干活，忙时时钟要冻结。
+const WAIT_TOOLS = new Set(['ask_user_question'])
+
+const DEFAULT_STEP_MS = 20000
+// 每步的预计耗时写在待办内容后面（App 的任务浮窗只显示内容+状态，没有别的字段可用）。
+// 只要末尾括号里全是「已/预计/数字/s/m/h// /≈/空格」，就当成是插件加的时间后缀，
+// 反复剥到干净为止（否则改格式后旧后缀会叠加，看起来像乱码）。
+const SUFFIX = /（[已预计0-9smh/≈\s]+）$/
+
+function loadCache() {
+  try {
+    const raw = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
+    const out = new Map()
+    for (const [sid, todos] of Object.entries(raw)) if (Array.isArray(todos)) out.set(sid, todos)
+    return out
+  } catch {
+    return new Map()
+  }
+}
+
+function saveCache(cache) {
+  try {
+    mkdirSync(dirname(STATE_FILE), { recursive: true })
+    writeFileSync(STATE_FILE, JSON.stringify(Object.fromEntries([...cache].slice(-50))))
+  } catch {}
+}
+
+// 每个会话里每一步的起止时刻（来自 todo/write 事件自带的时间戳）。
+const sessionTimes = new Map()
+// 每个会话的忙时时钟：只有 Agent 在干活（回合进行中）时才走，空闲 / 等待用户时暂停。
+const sessionBusy = new Map()
+let appendingSid = null
+const pendingAnnotate = new Map()
+const refreshTimers = new Map()
+
+function busyOf(sid) {
+  let clock = sessionBusy.get(sid)
+  if (clock === undefined) {
+    clock = new BusyClock()
+    sessionBusy.set(sid, clock)
+  }
+  return clock
+}
+
+function stripSuffix(content) {
+  let text = String(content ?? '').trim()
+  for (let i = 0; i < 6; i += 1) {
+    const next = text.replace(SUFFIX, '').trim()
+    if (next === text) break
+    text = next
+  }
+  return text
+}
+
+function fmt(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const total = Math.max(0, Math.round(ms / 1000))
+  if (total < 60) return `${total}s`
+  if (total < 3600) {
+    const m = Math.floor(total / 60)
+    const s = total % 60
+    return s === 0 ? `${m}m` : `${m}m${s}s`
+  }
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  return m === 0 ? `${h}h` : `${h}h${m}m`
+}
+
+// 标题里写明的时长优先于历史平均：如「等待到点（60s）」「写稿（约 3–5 分钟）」。
+// 返回 { low, high }（单值 high=low）；解析不出返回 undefined。
+function parseExplicitRange(content) {
+  const match = /(\d+(?:\.\d+)?)\s*(?:[–—~～\-]\s*(\d+(?:\.\d+)?))?\s*(秒钟|秒|s(?![a-z])|sec(?:ond)?s?|分钟|分|m(?![a-z])|min(?:ute)?s?|小时|h(?![a-z])|hr?s?)/i.exec(String(content ?? ''))
+  if (match === null) return undefined
+  const unit = match[3].toLowerCase()
+  const factor = unit === '小时' || unit === 'h' || unit.startsWith('hr') ? 3600000
+    : unit === '分钟' || unit === '分' || unit === 'm' || unit.startsWith('min') ? 60000
+      : 1000
+  const low = Number(match[1])
+  const high = match[2] === undefined ? low : Number(match[2])
+  if (!Number.isFinite(low) || !Number.isFinite(high) || low <= 0 || high <= 0) return undefined
+  return { low: Math.round(low * factor), high: Math.round(Math.max(low, high) * factor) }
+}
+
+// 一步的预估区间：优先用标题里写死的，其次用开工时锁定的。
+function predRangeOf(rec, key) {
+  if (rec !== undefined && Number.isFinite(rec.predLow) && Number.isFinite(rec.predHigh)) {
+    return { low: rec.predLow, high: rec.predHigh }
+  }
+  return parseExplicitRange(key)
+}
+
+// 展示用：有区间就写「3m–5m」，否则写锁定的单值。
+function predText(rec, key, est) {
+  const range = predRangeOf(rec, key)
+  if (range !== undefined) return range.low === range.high ? fmt(range.low) : `${fmt(range.low)}–${fmt(range.high)}`
+  return fmt(Number.isFinite(rec?.pred) ? rec.pred : est)
+}
+
+// 求和/算百分比用的代表值：区间取中点。
+function predMid(rec, key, est) {
+  const range = predRangeOf(rec, key)
+  if (range !== undefined) return Math.round((range.low + range.high) / 2)
+  return Number.isFinite(rec?.pred) ? rec.pred : est
+}
+
+function timesOf(sid) {
+  if (!sessionTimes.has(sid)) sessionTimes.set(sid, new Map())
+  return sessionTimes.get(sid)
+}
+
+function trackTodos(sid, todos, time) {
+  const times = timesOf(sid)
+  for (const todo of todos) {
+    const key = stripSuffix(todo?.content)
+    if (key === '') continue
+    let rec = times.get(key)
+    if (rec === undefined) {
+      // 开工时估一次：优先用标题里写明的时长/区间，否则用当前历史平均；之后不再变。
+      const range = parseExplicitRange(key)
+      rec = {
+        start: undefined, end: undefined,
+        pred: range !== undefined ? Math.round((range.low + range.high) / 2) : estimateMs(sid),
+        predLow: range?.low, predHigh: range?.high,
+      }
+      times.set(key, rec)
+    }
+    if (todo.status === 'in_progress') {
+      // 只有真正开始执行才算开始计时；预估在开工时已锁定，只允许标题里后来补的明确时长覆盖。
+      if (rec.end !== undefined || rec.start === undefined) {
+        rec.end = undefined
+        rec.start = time
+        const range = parseExplicitRange(key)
+        if (range !== undefined) {
+          rec.pred = Math.round((range.low + range.high) / 2)
+          rec.predLow = range.low
+          rec.predHigh = range.high
+        } else if (rec.pred === undefined) rec.pred = estimateMs(sid)
+      }
+    } else if (todo.status === 'completed') {
+      if (rec.end === undefined) {
+        const range = parseExplicitRange(key)
+        if (range !== undefined) {
+          rec.pred = Math.round((range.low + range.high) / 2)
+          rec.predLow = range.low
+          rec.predHigh = range.high
+        } else if (rec.pred === undefined) rec.pred = estimateMs(sid)
+        // 没记录到开始时刻（比如步骤被改名）就不编时间，只记完成。
+        rec.end = time
+      }
+    } else if (rec.end !== undefined) {
+      rec.end = undefined
+      rec.start = undefined
+      rec.pred = undefined
+    }
+  }
+}
+
+// 引擎重启后内存里的计时没了：正在进行的步骤从这一回合重新开始计，避免它一直不显示已用。
+function seedRunning(sid, todos, at) {
+  const times = timesOf(sid)
+  for (const todo of todos) {
+    if (todo?.status !== 'in_progress') continue
+    const key = stripSuffix(todo?.content)
+    if (key === '') continue
+    let rec = times.get(key)
+    if (rec === undefined) {
+      rec = { start: undefined, end: undefined, pred: undefined }
+      times.set(key, rec)
+    }
+    if (rec.start === undefined) {
+      rec.start = at
+      if (!Number.isFinite(rec.pred)) {
+        const range = parseExplicitRange(key)
+        rec.pred = range !== undefined ? Math.round((range.low + range.high) / 2) : estimateMs(sid)
+        if (range !== undefined) { rec.predLow = range.low; rec.predHigh = range.high }
+      }
+    }
+  }
+}
+
+// 用最近完成的几步估算后续每一步要多久；还没完成过就退回默认值。
+// 单步耗时按「真正干活」的时间算，所以等待用户的空闲不会被算进预估。
+function estimateMs(sid) {
+  const clock = busyOf(sid)
+  const durations = []
+  for (const rec of timesOf(sid).values()) {
+    if (rec.end === undefined || rec.start === undefined) continue
+    const duration = clock.elapsed(rec.start, rec.end)
+    if (Number.isFinite(duration) && duration > 0) durations.push(Math.max(1000, duration))
+  }
+  if (durations.length === 0) return DEFAULT_STEP_MS
+  durations.sort((a, b) => a - b)
+  const recent = durations.slice(-3)
+  const average = recent.reduce((sum, value) => sum + value, 0) / recent.length
+  return Number.isFinite(average) && average > 0 ? Math.round(average) : DEFAULT_STEP_MS
+}
+
+// 把「已完成用时 / 进行中已过 / 预计耗时」写进每一步的标题后面。
+// 已用时间只累计 Agent 干活的时间：停手（等待用户）时它会冻在当前值上。
+function annotate(sid, todos, now = Date.now()) {
+  const times = timesOf(sid)
+  const clock = busyOf(sid)
+  const est = estimateMs(sid)
+  return todos.map((todo) => {
+    const key = stripSuffix(todo.content)
+    const rec = times.get(key)
+    let suffix = ''
+    if (todo.status === 'completed' && rec !== undefined && rec.end !== undefined && rec.start !== undefined) {
+      const actual = clock.elapsed(rec.start, rec.end)
+      suffix = `（${fmt(actual)}/预计${predText(rec, key, est)}）`
+    } else if (todo.status === 'in_progress' && rec !== undefined && rec.start !== undefined) {
+      const elapsed = clock.elapsed(rec.start, now)
+      const mid = predMid(rec, key, est)
+      const over = elapsed > mid * 1.2 ? '·超' : ''
+      suffix = `（已${fmt(elapsed)}/预计${predText(rec, key, est)}${over}）`
+    } else if (todo.status === 'pending') {
+      suffix = `（预计${predText(rec, key, est)}）`
+    }
+    return { content: key + suffix, status: todo.status }
+  })
+}
+
+function cleanTodos(todos) {
+  return todos.map((todo) => ({ content: stripSuffix(todo.content), status: todo.status }))
+}
+
+// 读当前会话的待办（todos 投影）。
+function readTodos(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  let session
+  try { session = ctx.get('sessions')?.get?.(sessionId) } catch { return undefined }
+  if (session === undefined) return undefined
+  let snapshot
+  try { snapshot = ctx.get('sessionProjections')?.snapshot(session, ['todos']) } catch { return undefined }
+  const todos = snapshot?.values?.todos
+  return Array.isArray(todos) ? todos : undefined
+}
+
+const STEP_STATUS = { pending: 'todo', in_progress: 'current', completed: 'done' }
+
+export const name = 'local-collaborator'
+
+// 只保留一句：多步任务要有清单，任务浮窗才有数据。
+const PROMPT = `多步任务开工时先建 todo_write 清单，并给每步估一个时长写进标题（如「查资料（约3m）」「写稿（约4–6m）」「等待到点（60s）」）；之后只更新状态、不再改预估；要用户拍板时用 ask_user_question，不要把问题埋进正文。`
+
+export function apply(ctx) {
+  const cache = loadCache()
+
+  function appendTodos(session, sid, todos) {
+    appendingSid = sid
+    try {
+      session.append('todo/write', { todos })
+    } catch {} finally {
+      appendingSid = null
+    }
+  }
+
+  // 待办变化后，把耗时/预估补进标题再写回一次（防抖，避免连续更新刷屏）。
+  function scheduleAnnotate(session, sid) {
+    const existing = pendingAnnotate.get(sid)
+    if (existing !== undefined) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      pendingAnnotate.delete(sid)
+      const base = cache.get(sid)
+      if (!Array.isArray(base) || base.length === 0) return
+      appendTodos(session, sid, annotate(sid, base))
+      startRefresh(session, sid)
+    }, 250)
+    timer.unref?.()
+    pendingAnnotate.set(sid, timer)
+  }
+
+  function stopRefresh(sid) {
+    const timer = refreshTimers.get(sid)
+    if (timer === undefined) return
+    clearInterval(timer)
+    refreshTimers.delete(sid)
+  }
+
+  // 有步骤在进行中、且 Agent 正在干活时，每 5 秒刷新一次「已用时间」；一停手就冻住。
+  function startRefresh(session, sid) {
+    if (refreshTimers.has(sid)) return
+    const timer = setInterval(() => {
+      const base = cache.get(sid)
+      const doing = Array.isArray(base) && base.some((todo) => todo?.status === 'in_progress')
+      if (!doing || !busyOf(sid).isBusy()) {
+        stopRefresh(sid)
+        return
+      }
+      appendTodos(session, sid, annotate(sid, base))
+    }, 5000)
+    timer.unref?.()
+    refreshTimers.set(sid, timer)
+  }
+
+  try {
+    ctx.on('session/event', (session, event) => {
+      if (!session || typeof session.id !== 'string' || !event) return
+      const sid = session.id
+      if (appendingSid === sid) return // 自己写回的事件，不再处理，避免死循环
+      const at = typeof event.time === 'number' ? event.time : Date.now()
+
+      // 回合开始 = 开始干活；回合结束 = 停手。忙时时钟只在这两段之间走。
+      if (event.type === 'turn/end') {
+        busyOf(sid).markIdle(at)
+        stopRefresh(sid)
+        const last = cache.get(sid)
+        // 停手时再写一次，让「已用」精确停在回合结束这一刻。
+        if (Array.isArray(last) && last.length > 0) appendTodos(session, sid, annotate(sid, last, at))
+        return
+      }
+      if (event.type === 'turn/start') {
+        busyOf(sid).markBusy(at)
+        const last = cache.get(sid)
+        if (!Array.isArray(last) || last.length === 0) return
+        if (last.every((todo) => todo?.status === 'completed')) return
+        // 重启后缓存里的进行中步骤没有开始时刻，从这一回合补上，并让刷新循环跑起来。
+        seedRunning(sid, last, at)
+        const timer = setTimeout(() => {
+          appendTodos(session, sid, annotate(sid, last))
+          startRefresh(session, sid)
+        }, 80)
+        timer.unref?.()
+        return
+      }
+      // 询问框 / 宿主审批出现 = 等用户，Agent 没在干活：立刻冻表；回答后继续。
+      if (event.type === 'tool/call' || event.type === 'tool/result') {
+        const toolName = event.data?.name
+        if (!WAIT_TOOLS.has(toolName)) return
+        if (event.type === 'tool/call') {
+          busyOf(sid).markIdle(at)
+          stopRefresh(sid)
+          const last = cache.get(sid)
+          if (Array.isArray(last) && last.length > 0) appendTodos(session, sid, annotate(sid, last, at))
+        } else {
+          busyOf(sid).markBusy(at)
+        }
+        return
+      }
+      if (event.type === 'approval/asked') {
+        busyOf(sid).markIdle(at)
+        stopRefresh(sid)
+        return
+      }
+      if (event.type === 'approval/decided') {
+        busyOf(sid).markBusy(at)
+        return
+      }
+      if (event.type !== 'todo/write') return
+      const todos = event.data?.todos
+      if (!Array.isArray(todos) || todos.length === 0) return
+      trackTodos(sid, todos, at)
+      cache.set(sid, cleanTodos(todos))
+      saveCache(cache)
+      scheduleAnnotate(session, sid)
+    })
+  } catch {}
+
+  ctx.inject(['systemPrompt'], (sp) => {
+    sp.systemPrompt.section({
+      name: 'local-collaborator',
+      order: 860,
+      text: PROMPT,
+      interpolate: false,
+    })
+  })
+
+  ctx.inject(['dshGo'], (dshCtx) => {
+    dshCtx.dshGo.panel('board', {
+      view: () => ({
+        type: 'stack',
+        children: [
+          { type: 'progress', value: { $: 'data.done' }, max: { $: 'data.total' }, label: '任务进度', caption: { $: 'data.caption' } },
+          { type: 'steps', items: { $: 'data.steps' } },
+          { type: 'text', text: { $: 'data.hint' }, tone: 'muted' },
+        ],
+      }),
+      data: (scope, emit) => {
+        const sid = typeof scope.sessionId === 'string' ? scope.sessionId : ''
+        const render = () => {
+          const todos = readTodos(dshCtx, sid)
+          const times = timesOf(sid)
+          const clock = busyOf(sid)
+          const busy = clock.isBusy()
+          const est = estimateMs(sid)
+          const now = Date.now()
+          const total = todos ? todos.length : 0
+          const done = todos ? todos.filter((t) => t.status === 'completed').length : 0
+          const doing = todos ? todos.filter((t) => t.status === 'in_progress').length : 0
+          const remain = total - done
+          let caption = '暂无任务步骤'
+          if (total > 0 && done === total) caption = '全部完成'
+          else if (total > 0) {
+            const plannedOf = (t) => {
+              const k = stripSuffix(t.content)
+              const r = times.get(k)
+              return predMid(r, k, est)
+            }
+            const totalPlanned = todos.reduce((sum, t) => sum + plannedOf(t), 0)
+            const remainPlanned = todos.filter((t) => t.status !== 'completed').reduce((sum, t) => sum + plannedOf(t), 0)
+            caption = `进行中 ${doing} · 待开始 ${total - done - doing} · 总预计 ${fmt(totalPlanned)} · 剩余 ${fmt(remainPlanned)}`
+            if (doing > 0 && !busy) caption += ' · 空闲暂停'
+          }
+          const steps = todos
+            ? todos.map((t) => {
+              const key = stripSuffix(t.content)
+              const rec = times.get(key)
+              let detail
+              if (t.status === 'completed') {
+                if (rec !== undefined && rec.end !== undefined && rec.start !== undefined) {
+                  const actual = clock.elapsed(rec.start, rec.end)
+                  const predicted = predMid(rec, key, est)
+                  const pct = predicted > 0 ? Math.round((actual / predicted) * 100) : 0
+                  detail = `完成 · 用时 ${fmt(actual)} · 预计 ${predText(rec, key, est)}（${pct}%）`
+                } else detail = '已完成'
+              } else if (t.status === 'in_progress') {
+                const predicted = predMid(rec ?? undefined, key, est)
+                const elapsed = rec !== undefined && rec.start !== undefined ? clock.elapsed(rec.start, now) : undefined
+                const state = busy ? '进行中' : '进行中（已暂停）'
+                detail = elapsed !== undefined
+                  ? `${state} · 已 ${fmt(elapsed)} · 预计 ${predText(rec, key, est)}`
+                  : `${state} · 预计 ${predText(rec, key, est)}`
+              } else detail = `预计 ${predText(rec, key, est)}`
+              return { label: key, status: STEP_STATUS[t.status] ?? 'todo', detail }
+            })
+            : []
+          const hint = total > 0 ? '' : '模型用待办记录后会显示在这里'
+          emit({ done, total: total > 0 ? total : 1, caption, steps, hint })
+        }
+        render()
+        // 面板开着时，只有 Agent 在干活才每 5 秒重算一次，让「已用」跟着走；停手就重新冻住。
+        const timer = setInterval(() => {
+          if (busyOf(sid).isBusy()) render()
+        }, 5000)
+        timer.unref?.()
+        return () => clearInterval(timer)
+      },
+    })
+  })
+}
+
+=====（配套）agent-collaboration/SKILL.md =====
+
+---
+name: agent-collaboration
+description: 多步任务、遇到卡点或需要用户拍板时使用。教 Agent 什么时候该问、怎么用宿主提问卡（ask_user_question）问，什么时候不该打扰用户；不承担安全授权。
+---
+
+# Agent 协作规范
+
+## 核心原则
+
+- 能自己定的自己定；只有用户能决定的事才问。
+- 问之前先分析，不把不确定性原样抛给用户。
+- 需要拍板时用宿主提问卡（ask_user_question），不要把问题埋进正文。
+- 提问卡不负责授权：不要用选项暗示"执行危险操作"，也不要声称用户已授权。
+- 失败不要埋头重试；停手、说明、给方案，再问。
+
+## 什么时候必须问
+
+1. 目标有实质歧义，猜错会改变交付结果。
+2. 原方案遇到重大障碍，需要换路线、降范围或改交付方式。
+3. 继续做会扩大用户指定的范围（写/删/发布/付款/改配置）。
+4. 存在多个后果明显不同的方案，凭原始要求无法判断用户偏好。
+5. 已经多次尝试仍无进展（连续 2 次失败或同一调用重复 3 次就该停）。
+
+## 什么时候不要问
+
+- 普通工具失败，但有明确、安全的替代方案 -> 自己换。
+- 小问题在原目标范围内可自行解决。
+- 多个实现方式对用户没有实质差别。
+- 只是模型想获得更多信息，而这些信息不影响当前决策。
+- 自己能很快查证的事。
+
+## 怎么问（用 ask_user_question）
+
+- 一次只问一个关键决定；同一轮最多一张卡。
+- 卡片内容：
+  - header：一句话场景；
+  - question：**背景（为什么卡住）+ 需要你决定什么 + 我的建议**；
+  - options：2–4 个具体可执行的选项，每个 description 写清影响/代价；
+  - 把你推荐的选项放第一个，并在 label 里注明「（推荐）」。
+- 不要用空泛的"是/否"；选项要能直接执行。用户补充自由文本时按原意理解。
+- 用户没有明确回答当前问题时，不要当成允许；可以再确认一次。
+- 用户拒绝后，不要换参数、换工具或重试同一件事。
+
+## 步骤清单
+
+- 多步任务开工时先写 todo_write，**一次性给每步估一个时长写进标题**（如「查资料（约3m）」
+  「等待到点（60s）」）；之后只更新状态，不再改预估，也不要每一步重新估。
+- 估时只求量级对：能确定的写死（计时器、重启等待），不确定的写区间或「约 X」；
+  写不清的步骤留给代码用历史平均兜底。
+- 清单是 App 任务浮窗的唯一数据源；完成一步就更新状态。
+
+## 做完之后
+
+- 简要说明：实际完成了什么、验证了什么、遗留什么。
+- 不逐条汇报普通工具调用，不做进度旁白。
+
+## 边界
+
+- 安全拦截由宿主/权限系统负责；你只负责"该不该问"和"怎么问清楚"。
+- 删除、发布、付款等不可逆操作，不要承诺"可以撤销"。
+- 用户没有明确同意前，不要替用户做不可逆决定。
