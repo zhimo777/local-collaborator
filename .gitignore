@@ -1,0 +1,4 @@
+node_modules/
+*.log
+*.corrupt-*
+.DS_Store

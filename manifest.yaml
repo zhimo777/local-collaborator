@@ -1,4 +1,4 @@
 name: local-collaborator
 type: hook
-version: 1.0.16
+version: 1.0.19
 description: 协作者：投影待办（把每步已用/预计写回 todo 标题，供 App 任务浮窗和「任务步骤」面板显示），注入一句协作提示，并提供解释风格切换（通俗易懂/标准/专业精准）；提问与清单细则见 agent-collaboration 技能。
