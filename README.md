@@ -27,7 +27,7 @@ local-collaborator/
 ```sh
 P="${DSH_HOME:-$HOME/.dsh}/dsh-go/plugins/local-collaborator"
 mkdir -p "$(dirname "$P")"
-git clone https://github.com/<你的GitHub用户名>/local-collaborator.git "$P"
+git clone https://github.com/zhimo777/local-collaborator.git "$P"
 dsh plugin --profile web add "$P"
 ```
 
